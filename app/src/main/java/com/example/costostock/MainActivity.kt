@@ -1,8 +1,10 @@
 package com.example.costostock
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -11,7 +13,10 @@ import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Store
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -27,6 +32,8 @@ import com.example.costostock.view.ProfileScreen
 import com.example.costostock.view.RegisterScreen
 import com.example.costostock.view.VoucherScreen
 import com.example.costostock.view.VouchersListScreen
+import com.example.costostock.viewmodel.AuthViewModel
+import java.util.UUID
 
 const val HIDE_EXPIRED_OFFERS = false
 
@@ -86,6 +93,24 @@ data class PurchaseVoucher(
     val paymentStatus: String = "PAGO SIMULADO"
 )
 
+const val MAX_QUESTIONS_PER_PRODUCT = 2
+
+enum class QuestionStatus { PENDIENTE, APROBADA, RECHAZADA }
+
+data class ProductQuestion(
+    val id: String,
+    val productId: String,
+    val askerEmail: String,
+    val askerName: String,
+    val text: String,
+    val createdAtMillis: Long,
+    val status: QuestionStatus = QuestionStatus.PENDIENTE,
+    val answer: String = "",
+    val answeredAtMillis: Long = 0L
+) {
+    val isAnswered: Boolean get() = answer.isNotBlank()
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,13 +122,23 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Navegación de la app. La sesión (usuario y TOKEN) la maneja AuthViewModel, que habla
+ * con el microservicio auth-service a través de Retrofit (patrón MVVM de la Guía 14).
+ * Productos, carrito, vouchers y preguntas siguen guardándose en memoria como antes.
+ */
 @Composable
-fun AppNavigation() {
+fun AppNavigation(
+    authViewModel: AuthViewModel = viewModel()
+) {
     val navController = rememberNavController()
+    val context = LocalContext.current
     var currentUserRole by remember { mutableStateOf("CLIENTE") }
-    var currentUser by remember {
-        mutableStateOf<User?>(null)
-    }
+
+    // La sesión viene del ViewModel (antes era una variable local + UserRepository en memoria)
+    val currentUser by authViewModel.usuarioActual.collectAsState()
+    val solicitudes by authViewModel.solicitudes.collectAsState()
+    val sesionExpirada by authViewModel.sesionExpirada.collectAsState()
 
     val productsList = remember {
         mutableStateListOf(
@@ -157,6 +192,7 @@ fun AppNavigation() {
 
     val cartItems = remember { mutableStateListOf<CartItem>() }
     val vouchers = remember { mutableStateListOf<PurchaseVoucher>() }
+    val questions = remember { mutableStateListOf<ProductQuestion>() }
 
     fun changeStock(productId: String, delta: Int) {
         val index = productsList.indexOfFirst { it.id == productId }
@@ -188,11 +224,77 @@ fun AppNavigation() {
         cartItems.clear()
     }
 
+    fun updateQuestion(questionId: String, transform: (ProductQuestion) -> ProductQuestion) {
+        val index = questions.indexOfFirst { it.id == questionId }
+        if (index >= 0) {
+            questions[index] = transform(questions[index])
+        }
+    }
+
+    fun askQuestion(productId: String, text: String): Boolean {
+        val user = currentUser ?: return false
+        if (user.role != "CLIENTE") return false
+        if (productsList.none { it.id == productId }) return false
+
+        val used = questions.count {
+            it.productId == productId &&
+                    it.askerEmail.equals(user.correo, ignoreCase = true) &&
+                    it.status != QuestionStatus.RECHAZADA
+        }
+        if (used >= MAX_QUESTIONS_PER_PRODUCT) return false
+
+        questions.add(
+            0,
+            ProductQuestion(
+                id = "Q-${UUID.randomUUID().toString().take(8).uppercase()}",
+                productId = productId,
+                askerEmail = user.correo,
+                askerName = user.nombre.ifBlank { user.correo },
+                text = text.trim(),
+                createdAtMillis = System.currentTimeMillis()
+            )
+        )
+        return true
+    }
+
+    fun reviewQuestion(questionId: String, status: QuestionStatus) {
+        if (currentUser?.role != "ADMINISTRADOR") return
+        updateQuestion(questionId) { question ->
+            if (question.status == QuestionStatus.PENDIENTE) question.copy(status = status) else question
+        }
+    }
+
+    fun answerQuestion(questionId: String, answer: String) {
+        if (currentUser?.role != "VENDEDOR" && currentUser?.role != "ADMINISTRADOR") return
+        updateQuestion(questionId) { question ->
+            if (question.status == QuestionStatus.APROBADA && !question.isAnswered) {
+                question.copy(answer = answer.trim(), answeredAtMillis = System.currentTimeMillis())
+            } else {
+                question
+            }
+        }
+    }
+
     fun logout() {
-        currentUser = null
+        authViewModel.cerrarSesion() // borra el TOKEN guardado en el teléfono
         releaseCart()
         navController.navigate("login") {
             popUpTo(0)
+        }
+    }
+
+    fun irAlInicio(rol: String) {
+        currentUserRole = rol
+        navController.navigate("home/$rol") {
+            popUpTo(0)
+        }
+    }
+
+    // El backend rechazó el TOKEN (vencido o cuenta rechazada): se vuelve al login
+    LaunchedEffect(sesionExpirada) {
+        if (sesionExpirada) {
+            Toast.makeText(context, "Tu sesión expiró. Vuelve a iniciar sesión.", Toast.LENGTH_LONG).show()
+            logout()
         }
     }
 
@@ -222,6 +324,7 @@ fun AppNavigation() {
 
     // El detalle y la edición del producto se muestran a pantalla completa (sin la barra inferior)
     val showBottomBar = currentRoute != null &&
+            currentRoute != "inicio" &&
             currentRoute != "login" &&
             currentRoute != "register" &&
             !currentRoute.startsWith("productDetail") &&
@@ -284,21 +387,42 @@ fun AppNavigation() {
     ) { innerPadding ->
         NavHost(
             navController = navController,
-            startDestination = "login",
+            startDestination = "inicio",
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
 
+            // Pantalla de carga: si quedó una sesión guardada, entra directo sin pedir la contraseña
+            composable("inicio") {
+                LaunchedEffect(Unit) {
+                    authViewModel.restaurarSesion()
+                        .onSuccess { usuario ->
+                            if (usuario != null) {
+                                irAlInicio(usuario.role)
+                            } else {
+                                navController.navigate("login") { popUpTo(0) }
+                            }
+                        }
+                        .onFailure { error ->
+                            Toast.makeText(
+                                context,
+                                error.message ?: "No se pudo restaurar la sesión",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            navController.navigate("login") { popUpTo(0) }
+                        }
+                }
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+
             composable("login") {
                 LoginScreen(
-                    onLoginSuccess = { user ->
-                        currentUser = user
-                        currentUserRole = user.role
-                        navController.navigate("home/${user.role}") {
-                            popUpTo("login") { inclusive = true }
-                        }
-                    },
+                    // auth-service: correo + contraseña -> TOKEN
+                    onLogin = { correo, password -> authViewModel.login(correo, password) },
+                    onLoginSuccess = { user -> irAlInicio(user.role) },
                     onNavigateToRegister = {
                         navController.navigate("register")
                     }
@@ -307,13 +431,11 @@ fun AppNavigation() {
 
             composable("register") {
                 RegisterScreen(
-                    onRegisterSuccess = { user ->
-                        currentUser = user
-                        currentUserRole = user.role
-                        navController.navigate("home/${user.role}") {
-                            popUpTo("login") { inclusive = true }
-                        }
+                    // auth-service: crea la cuenta (el vendedor envía también su ficha)
+                    onRegister = { nombre, correo, telefono, password, rol, ficha ->
+                        authViewModel.registrar(nombre, correo, telefono, password, rol, ficha)
                     },
+                    onRegisterSuccess = { user -> irAlInicio(user.role) },
                     onNavigateToLogin = {
                         navController.popBackStack()
                     }
@@ -332,12 +454,22 @@ fun AppNavigation() {
                     role = userRole,
                     user = currentUser,
                     pendingRequests = if (currentUser?.role == "ADMINISTRADOR") {
-                        UserRepository.pendingRequestsCount()
+                        solicitudes.count { it.status == AccountStatus.PENDIENTE }
+                    } else {
+                        0
+                    },
+                    pendingQuestions = if (currentUser?.role == "ADMINISTRADOR") {
+                        questions.count { it.status == QuestionStatus.PENDIENTE }
                     } else {
                         0
                     },
                     onAddToCart = { product -> addToCart(product) },
                     onOpenProduct = { product -> openProduct(product) },
+                    onOpenPendingQuestions = {
+                        questions.lastOrNull { it.status == QuestionStatus.PENDIENTE }?.let { pending ->
+                            productsList.firstOrNull { it.id == pending.productId }?.let { openProduct(it) }
+                        }
+                    },
                     onOpenProfile = {
                         navController.navigate("profile") { launchSingleTop = true }
                     },
@@ -346,25 +478,21 @@ fun AppNavigation() {
             }
 
             composable("profile") {
+                // Al abrir el perfil, el admin recarga las solicitudes desde el backend
+                LaunchedEffect(Unit) {
+                    if (currentUser?.role == "ADMINISTRADOR") authViewModel.cargarSolicitudes()
+                }
+
                 ProfileScreen(
                     user = currentUser,
                     onBack = { navController.popBackStack() },
-                    onSave = { nombre, telefono ->
-                        val updated = currentUser?.let { user ->
-                            UserRepository.updateProfile(
-                                correo = user.correo,
-                                nombre = nombre,
-                                telefono = telefono
-                            )
-                        }
-                        if (updated != null) currentUser = updated
-                        updated != null
-                    },
+                    // auth-service: actualiza nombre y teléfono (con el TOKEN)
+                    onSave = { nombre, telefono -> authViewModel.actualizarPerfil(nombre, telefono) },
                     onLogout = { logout() },
-                    // Solicitudes de cuentas de vendedor (solo se muestran al administrador)
-                    approvalRequests = UserRepository.approvalRequests(),
-                    onApproveRequest = { request -> UserRepository.approveRequest(request.correo) },
-                    onRejectRequest = { request -> UserRepository.rejectRequest(request.correo) }
+                    // Solicitudes de cuentas de vendedor, con su ficha (solo se muestran al administrador)
+                    approvalRequests = solicitudes,
+                    onApproveRequest = { request -> authViewModel.aprobar(request) },
+                    onRejectRequest = { request -> authViewModel.rechazar(request) }
                 )
             }
 
@@ -373,11 +501,16 @@ fun AppNavigation() {
                 ProductDetailScreen(
                     product = productsList.firstOrNull { it.id == productId },
                     cartCount = cartItems.sumOf { it.quantity },
+                    user = currentUser,
+                    questions = questions.filter { it.productId == productId },
                     onBack = { navController.popBackStack() },
                     onAddToCart = { product -> addToCart(product) },
                     onOpenCart = {
                         navController.navigate("cart") { launchSingleTop = true }
-                    }
+                    },
+                    onAskQuestion = { text -> productId != null && askQuestion(productId, text) },
+                    onReviewQuestion = { question, status -> reviewQuestion(question.id, status) },
+                    onAnswerQuestion = { question, answer -> answerQuestion(question.id, answer) }
                 )
             }
 
@@ -397,6 +530,7 @@ fun AppNavigation() {
                     onDeleteProduct = { productToDelete ->
                         productsList.remove(productToDelete)
                         cartItems.removeAll { it.product.id == productToDelete.id }
+                        questions.removeAll { it.productId == productToDelete.id }
                     },
                     onOpenProduct = { product -> openProduct(product) }
                 )

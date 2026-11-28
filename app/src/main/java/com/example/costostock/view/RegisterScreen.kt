@@ -23,8 +23,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.costostock.AccountStatus
+import com.example.costostock.SellerFicha
 import com.example.costostock.User
-import com.example.costostock.UserRepository
+import com.example.costostock.requiresApproval
+import kotlinx.coroutines.launch
 
 const val NAME_MAX_LENGTH = 40
 
@@ -53,8 +55,21 @@ fun validatePassword(password: String): String? = when {
     else -> null
 }
 
+/**
+ * [onRegister] crea la cuenta en el backend (microservicio auth-service).
+ * Cliente: queda aprobado y entra de inmediato. Vendedor: queda PENDIENTE.
+ * El vendedor envía también su ficha; el backend revisa que el RUT no esté repetido.
+ */
 @Composable
 fun RegisterScreen(
+    onRegister: suspend (
+        nombre: String,
+        correo: String,
+        telefono: String,
+        password: String,
+        rol: String,
+        ficha: SellerFicha?
+    ) -> Result<User>,
     onRegisterSuccess: (User) -> Unit,
     onNavigateToLogin: () -> Unit
 ) {
@@ -65,10 +80,14 @@ fun RegisterScreen(
     var confirmPassword by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var passwordVisible by remember { mutableStateOf(false) }
-    val roles = listOf("CLIENTE", "VENDEDOR", "ADMINISTRADOR")
+    // Los administradores no se registran desde la app: el backend crea el admin al arrancar
+    val roles = listOf("CLIENTE", "VENDEDOR")
     var selectedRole by remember { mutableStateOf(roles[0]) }
     var pendingUser by remember { mutableStateOf<User?>(null) }
+    val draft = remember { SellerFichaDraft() }
+    var cargando by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
 
     fun attemptRegistration() {
         when {
@@ -90,28 +109,34 @@ fun RegisterScreen(
             password != confirmPassword ->
                 errorMessage = "Las contraseñas no coinciden"
 
-            UserRepository.findByEmail(correo)?.status == AccountStatus.PENDIENTE ->
-                errorMessage = "Ya hay una solicitud pendiente con este correo"
+            selectedRole == "VENDEDOR" && validateSellerFicha(draft) != null ->
+                errorMessage = validateSellerFicha(draft)
 
+            // "Correo en uso", "solicitud pendiente" y "RUT repetido" ahora los revisa el backend
             else -> {
-                val newUser = UserRepository.registerNewUser(
-                    correo = correo,
-                    password = password,
-                    role = selectedRole,
-                    nombre = username,
-                    telefono = numero
-                )
-
-                if (newUser != null) {
-                    focusManager.clearFocus()
-                    if (newUser.status == AccountStatus.PENDIENTE) {
-                        // Vendedor: no entra todavía, se muestra el aviso de solicitud enviada
-                        pendingUser = newUser
-                    } else {
-                        onRegisterSuccess(newUser)
-                    }
-                } else {
-                    errorMessage = "El correo electronico ya esta en uso"
+                focusManager.clearFocus()
+                cargando = true
+                errorMessage = null
+                scope.launch {
+                    onRegister(
+                        username,
+                        correo,
+                        numero,
+                        password,
+                        selectedRole,
+                        if (selectedRole == "VENDEDOR") draft.toFicha() else null
+                    )
+                        .onSuccess { newUser ->
+                            if (newUser.status == AccountStatus.PENDIENTE) {
+                                // Vendedor: no entra todavía, se muestra el aviso de solicitud enviada
+                                pendingUser = newUser
+                            } else {
+                                onRegisterSuccess(newUser)
+                            }
+                        }
+                        // Ej: "El correo ya está registrado" (lo responde el backend)
+                        .onFailure { error -> errorMessage = error.message ?: "No se pudo crear la cuenta" }
+                    cargando = false
                 }
             }
         }
@@ -161,7 +186,7 @@ fun RegisterScreen(
             }
         }
 
-        if (UserRepository.requiresApproval(selectedRole)) {
+        if (requiresApproval(selectedRole)) {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "Las cuentas de ${selectedRole.lowercase()} deben ser aprobadas por un administrador antes de poder usarse.",
@@ -268,11 +293,19 @@ fun RegisterScreen(
                 imeAction = ImeAction.Done
             ),
             keyboardActions = KeyboardActions(
-                onDone = { attemptRegistration() }
+                onDone = { if (!cargando) attemptRegistration() }
             ),
             isError = errorMessage != null,
             modifier = Modifier.fillMaxWidth()
         )
+
+        if (selectedRole == "VENDEDOR") {
+            Spacer(modifier = Modifier.height(16.dp))
+            SellerFichaForm(
+                draft = draft,
+                onEdit = { errorMessage = null }
+            )
+        }
 
         if (!errorMessage.isNullOrEmpty()) {
             Spacer(modifier = Modifier.height(8.dp))
@@ -283,9 +316,14 @@ fun RegisterScreen(
 
         Button(
             onClick = { attemptRegistration() },
+            enabled = !cargando,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Registrarse")
+            if (cargando) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+            } else {
+                Text("Registrarse")
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))

@@ -70,6 +70,18 @@ Costo_Stock_Spa/
 
 ---
 
+## 🔐 Backend: microservicio auth-service
+
+La app se conecta por **Retrofit** al microservicio **auth-service** (repositorio [`costostock-backend`](https://github.com/TioBicho/costostock-backend), Kotlin + Spring Boot). Este microservicio se encarga de:
+- el registro, incluida la ficha del vendedor;
+- el login con **TOKEN**;
+- el perfil;
+- la aprobación de cuentas de vendedor.
+
+Para probarlo corre en el PC desde IntelliJ (puerto 8081). Cómo conectar la app y cómo viaja el token: [`BACKEND.md`](BACKEND.md).
+
+---
+
 ## ⚙️ Instalación y Ejecución
 
 1. **Clonar el repositorio:**
@@ -82,9 +94,15 @@ Costo_Stock_Spa/
    - Seleccionar **File > Open...** y elegir la carpeta raíz `Costo_Stock_Spa`.
    - Esperar a que Gradle sincronice las dependencias del proyecto.
 
-3. **Ejecutar la aplicación:**
+3. **Levantar el microservicio auth-service:**
+   - Clonar [`costostock-backend`](https://github.com/TioBicho/costostock-backend) en IntelliJ y ejecutar `Application.kt` (ver su README).
+   - Sin el microservicio corriendo, la app no puede iniciar sesión ni registrar cuentas.
+
+4. **Ejecutar la aplicación:**
    - Conectar un dispositivo físico con depuración USB activada o iniciar un emulador con Android 8.0 (API 26) o superior.
+   - En un celular físico, poner la IP del PC en `data/remote/RetrofitInstance.kt` (ver [`BACKEND.md`](BACKEND.md)).
    - Presionar el botón **Run** (`Shift + F10` o el ícono verde de reproducción).
+   - Administrador de ejemplo: `admin@costostock.cl` / `Admin12345` (lo crea el microservicio).
 
 ---
 

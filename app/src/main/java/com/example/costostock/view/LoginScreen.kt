@@ -19,11 +19,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.example.costostock.AccountStatus
 import com.example.costostock.User
-import com.example.costostock.UserRepository
+import kotlinx.coroutines.launch
+
+/**
+ * [onLogin] inicia sesión en el backend (auth-service), que devuelve el TOKEN y el perfil.
+ * Solo entran las cuentas aprobadas; si está pendiente o rechazada se muestra el motivo.
+ */
 @Composable
 fun LoginScreen(
+    onLogin: suspend (correo: String, password: String) -> Result<User>,
     onLoginSuccess: (User) -> Unit,
     onNavigateToRegister: () -> Unit
 ) {
@@ -31,8 +36,28 @@ fun LoginScreen(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf("") }
+    var cargando by remember { mutableStateOf(false) }
 
     val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+
+    fun iniciarSesion() {
+        focusManager.clearFocus()
+        if (correo.isBlank() || password.isEmpty()) {
+            errorMessage = "Ingresa tus credenciales"
+            return
+        }
+        cargando = true
+        errorMessage = ""
+        scope.launch {
+            onLogin(correo, password)
+                .onSuccess { usuario -> onLoginSuccess(usuario) }
+                .onFailure { error ->
+                    errorMessage = error.message ?: "No se pudo iniciar sesión"
+                }
+            cargando = false
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -97,7 +122,7 @@ fun LoginScreen(
                 imeAction = ImeAction.Done
             ),
             keyboardActions = KeyboardActions(
-                onDone = { focusManager.clearFocus() }
+                onDone = { if (!cargando) iniciarSesion() }
             ),
             modifier = Modifier.fillMaxWidth()
         )
@@ -113,35 +138,21 @@ fun LoginScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
         Button(
-            onClick = {
-                focusManager.clearFocus()
-
-                if (correo.isNotEmpty() && password.isNotEmpty()) {
-                    val loggedUser = UserRepository.validateLogin(correo, password)
-
-                    if (loggedUser != null) {
-                        val tipoCuenta = loggedUser.role.lowercase()
-                        when (loggedUser.status) {
-                            AccountStatus.APROBADA -> onLoginSuccess(loggedUser)
-
-                            AccountStatus.PENDIENTE -> errorMessage =
-                                "Tu cuenta de $tipoCuenta está pendiente de aprobación. " +
-                                        "Podrás ingresar cuando un administrador la apruebe."
-
-                            AccountStatus.RECHAZADA -> errorMessage =
-                                "Tu solicitud de cuenta de $tipoCuenta fue rechazada por un administrador."
-                        }
-                    } else {
-                        errorMessage = "Usuario o contraseña incorrectos"
-                    }
-                } else {
-                    errorMessage = "Ingresa tus credenciales"
-                }
-            },
+            onClick = { iniciarSesion() },
+            enabled = !cargando,
             modifier = Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.medium
         ) {
-            Text("Iniciar Sesión", modifier = Modifier.padding(vertical = 8.dp))
+            if (cargando) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .padding(vertical = 4.dp)
+                        .size(24.dp),
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Text("Iniciar Sesión", modifier = Modifier.padding(vertical = 8.dp))
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))

@@ -30,20 +30,31 @@ import kotlinx.coroutines.launch
 private const val PHONE_MAX_LENGTH = 20
 private const val PHONE_ALLOWED_SYMBOLS = "+ -()"
 
+/**
+ * Perfil del usuario: muestra los datos de la cuenta, permite modificar
+ * el nombre y el número de teléfono, y cerrar sesión.
+ * Si el usuario es ADMINISTRADOR, abajo aparece la sección "Solicitudes"
+ * para aprobar o rechazar cuentas de vendedor.
+ *
+ * [onSave] envía el nombre y teléfono ya validados al backend (PUT api/auth/me, con el TOKEN).
+ * [onApproveRequest]/[onRejectRequest] llaman a los endpoints de solicitudes (solo admin).
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
     user: User?,
     onBack: () -> Unit,
-    onSave: (nombre: String, telefono: String) -> Boolean,
+    onSave: suspend (nombre: String, telefono: String) -> Result<User>,
     onLogout: () -> Unit,
     approvalRequests: List<User> = emptyList(),
-    onApproveRequest: (User) -> Unit = {},
-    onRejectRequest: (User) -> Unit = {}
+    onApproveRequest: suspend (User) -> Result<User> = { Result.success(it) },
+    onRejectRequest: suspend (User) -> Result<User> = { Result.success(it) }
 ) {
+    // Se reinician cuando cambia el usuario (por ejemplo, después de guardar)
     var nombre by remember(user) { mutableStateOf(user?.nombre.orEmpty()) }
     var telefono by remember(user) { mutableStateOf(user?.telefono.orEmpty()) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var guardando by remember { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -64,12 +75,16 @@ fun ProfileScreen(
                 errorMessage = "Ingresa un teléfono válido (mínimo 8 dígitos)"
 
             else -> {
-                if (onSave(nombre.trim(), telefono.trim())) {
-                    errorMessage = null
-                    focusManager.clearFocus()
-                    scope.launch { snackbarHostState.showSnackbar("Datos actualizados") }
-                } else {
-                    errorMessage = "No se pudieron guardar los cambios."
+                guardando = true
+                errorMessage = null
+                focusManager.clearFocus()
+                scope.launch {
+                    onSave(nombre.trim(), telefono.trim())
+                        .onSuccess { snackbarHostState.showSnackbar("Datos actualizados") }
+                        .onFailure { error ->
+                            errorMessage = error.message ?: "No se pudieron guardar los cambios."
+                        }
+                    guardando = false
                 }
             }
         }
@@ -109,6 +124,7 @@ fun ProfileScreen(
                     .padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // Encabezado: ícono de usuario, nombre y rol
                 Icon(
                     imageVector = Icons.Default.AccountCircle,
                     contentDescription = null,
@@ -138,6 +154,7 @@ fun ProfileScreen(
 
                 Spacer(modifier = Modifier.height(24.dp))
 
+                // Datos editables de la cuenta
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
@@ -157,6 +174,7 @@ fun ProfileScreen(
                         OutlinedTextField(
                             value = nombre,
                             onValueChange = {
+                                // Mismas reglas que en el registro: solo letras y espacios
                                 if (it.length <= NAME_MAX_LENGTH && it.all { c -> c.isLetter() || c == ' ' }) {
                                     nombre = it
                                 }
@@ -172,6 +190,7 @@ fun ProfileScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
+                        // El correo identifica la cuenta (y sus vouchers), por eso no se edita
                         OutlinedTextField(
                             value = user.correo,
                             onValueChange = {},
@@ -200,7 +219,7 @@ fun ProfileScreen(
                                 imeAction = ImeAction.Done
                             ),
                             keyboardActions = KeyboardActions(
-                                onDone = { if (hasChanges) saveChanges() else focusManager.clearFocus() }
+                                onDone = { if (hasChanges && !guardando) saveChanges() else focusManager.clearFocus() }
                             ),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -215,19 +234,24 @@ fun ProfileScreen(
 
                         Button(
                             onClick = { saveChanges() },
-                            enabled = hasChanges,
+                            enabled = hasChanges && !guardando,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Guardar cambios", fontWeight = FontWeight.SemiBold)
+                            if (guardando) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Guardar cambios", fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
 
+                // Solo el administrador ve las solicitudes de cuentas de vendedor
                 if (user.role == "ADMINISTRADOR") {
                     Spacer(modifier = Modifier.height(24.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
@@ -235,17 +259,23 @@ fun ProfileScreen(
                     ApprovalRequestsSection(
                         requests = approvalRequests,
                         onApprove = { request ->
-                            onApproveRequest(request)
                             scope.launch {
+                                val mensaje = onApproveRequest(request).fold(
+                                    onSuccess = { "Cuenta de ${request.displayName()} aprobada" },
+                                    onFailure = { it.message ?: "No se pudo aprobar la solicitud" }
+                                )
                                 snackbarHostState.currentSnackbarData?.dismiss()
-                                snackbarHostState.showSnackbar("Cuenta de ${request.displayName()} aprobada")
+                                snackbarHostState.showSnackbar(mensaje)
                             }
                         },
                         onReject = { request ->
-                            onRejectRequest(request)
                             scope.launch {
+                                val mensaje = onRejectRequest(request).fold(
+                                    onSuccess = { "Solicitud de ${request.displayName()} rechazada" },
+                                    onFailure = { it.message ?: "No se pudo rechazar la solicitud" }
+                                )
                                 snackbarHostState.currentSnackbarData?.dismiss()
-                                snackbarHostState.showSnackbar("Solicitud de ${request.displayName()} rechazada")
+                                snackbarHostState.showSnackbar(mensaje)
                             }
                         }
                     )
