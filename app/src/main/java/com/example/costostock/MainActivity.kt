@@ -1,8 +1,10 @@
 package com.example.costostock
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -11,7 +13,10 @@ import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material.icons.filled.Store
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -27,6 +32,7 @@ import com.example.costostock.view.ProfileScreen
 import com.example.costostock.view.RegisterScreen
 import com.example.costostock.view.VoucherScreen
 import com.example.costostock.view.VouchersListScreen
+import com.example.costostock.viewmodel.AuthViewModel
 import java.util.UUID
 
 const val HIDE_EXPIRED_OFFERS = false
@@ -116,13 +122,23 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Navegación de la app. La sesión (usuario y TOKEN) la maneja AuthViewModel, que habla
+ * con el microservicio auth-service a través de Retrofit (patrón MVVM de la Guía 14).
+ * Productos, carrito, vouchers y preguntas siguen guardándose en memoria como antes.
+ */
 @Composable
-fun AppNavigation() {
+fun AppNavigation(
+    authViewModel: AuthViewModel = viewModel()
+) {
     val navController = rememberNavController()
+    val context = LocalContext.current
     var currentUserRole by remember { mutableStateOf("CLIENTE") }
-    var currentUser by remember {
-        mutableStateOf<User?>(null)
-    }
+
+    // La sesión viene del ViewModel (antes era una variable local + UserRepository en memoria)
+    val currentUser by authViewModel.usuarioActual.collectAsState()
+    val solicitudes by authViewModel.solicitudes.collectAsState()
+    val sesionExpirada by authViewModel.sesionExpirada.collectAsState()
 
     val productsList = remember {
         mutableStateListOf(
@@ -260,10 +276,25 @@ fun AppNavigation() {
     }
 
     fun logout() {
-        currentUser = null
+        authViewModel.cerrarSesion() // borra el TOKEN guardado en el teléfono
         releaseCart()
         navController.navigate("login") {
             popUpTo(0)
+        }
+    }
+
+    fun irAlInicio(rol: String) {
+        currentUserRole = rol
+        navController.navigate("home/$rol") {
+            popUpTo(0)
+        }
+    }
+
+    // El backend rechazó el TOKEN (vencido o cuenta rechazada): se vuelve al login
+    LaunchedEffect(sesionExpirada) {
+        if (sesionExpirada) {
+            Toast.makeText(context, "Tu sesión expiró. Vuelve a iniciar sesión.", Toast.LENGTH_LONG).show()
+            logout()
         }
     }
 
@@ -293,6 +324,7 @@ fun AppNavigation() {
 
     // El detalle y la edición del producto se muestran a pantalla completa (sin la barra inferior)
     val showBottomBar = currentRoute != null &&
+            currentRoute != "inicio" &&
             currentRoute != "login" &&
             currentRoute != "register" &&
             !currentRoute.startsWith("productDetail") &&
@@ -355,21 +387,42 @@ fun AppNavigation() {
     ) { innerPadding ->
         NavHost(
             navController = navController,
-            startDestination = "login",
+            startDestination = "inicio",
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
 
+            // Pantalla de carga: si quedó una sesión guardada, entra directo sin pedir la contraseña
+            composable("inicio") {
+                LaunchedEffect(Unit) {
+                    authViewModel.restaurarSesion()
+                        .onSuccess { usuario ->
+                            if (usuario != null) {
+                                irAlInicio(usuario.role)
+                            } else {
+                                navController.navigate("login") { popUpTo(0) }
+                            }
+                        }
+                        .onFailure { error ->
+                            Toast.makeText(
+                                context,
+                                error.message ?: "No se pudo restaurar la sesión",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            navController.navigate("login") { popUpTo(0) }
+                        }
+                }
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+
             composable("login") {
                 LoginScreen(
-                    onLoginSuccess = { user ->
-                        currentUser = user
-                        currentUserRole = user.role
-                        navController.navigate("home/${user.role}") {
-                            popUpTo("login") { inclusive = true }
-                        }
-                    },
+                    // auth-service: correo + contraseña -> TOKEN
+                    onLogin = { correo, password -> authViewModel.login(correo, password) },
+                    onLoginSuccess = { user -> irAlInicio(user.role) },
                     onNavigateToRegister = {
                         navController.navigate("register")
                     }
@@ -378,13 +431,11 @@ fun AppNavigation() {
 
             composable("register") {
                 RegisterScreen(
-                    onRegisterSuccess = { user ->
-                        currentUser = user
-                        currentUserRole = user.role
-                        navController.navigate("home/${user.role}") {
-                            popUpTo("login") { inclusive = true }
-                        }
+                    // auth-service: crea la cuenta (el vendedor envía también su ficha)
+                    onRegister = { nombre, correo, telefono, password, rol, ficha ->
+                        authViewModel.registrar(nombre, correo, telefono, password, rol, ficha)
                     },
+                    onRegisterSuccess = { user -> irAlInicio(user.role) },
                     onNavigateToLogin = {
                         navController.popBackStack()
                     }
@@ -403,7 +454,7 @@ fun AppNavigation() {
                     role = userRole,
                     user = currentUser,
                     pendingRequests = if (currentUser?.role == "ADMINISTRADOR") {
-                        UserRepository.pendingRequestsCount()
+                        solicitudes.count { it.status == AccountStatus.PENDIENTE }
                     } else {
                         0
                     },
@@ -427,25 +478,21 @@ fun AppNavigation() {
             }
 
             composable("profile") {
+                // Al abrir el perfil, el admin recarga las solicitudes desde el backend
+                LaunchedEffect(Unit) {
+                    if (currentUser?.role == "ADMINISTRADOR") authViewModel.cargarSolicitudes()
+                }
+
                 ProfileScreen(
                     user = currentUser,
                     onBack = { navController.popBackStack() },
-                    onSave = { nombre, telefono ->
-                        val updated = currentUser?.let { user ->
-                            UserRepository.updateProfile(
-                                correo = user.correo,
-                                nombre = nombre,
-                                telefono = telefono
-                            )
-                        }
-                        if (updated != null) currentUser = updated
-                        updated != null
-                    },
+                    // auth-service: actualiza nombre y teléfono (con el TOKEN)
+                    onSave = { nombre, telefono -> authViewModel.actualizarPerfil(nombre, telefono) },
                     onLogout = { logout() },
-                    // Solicitudes de cuentas de vendedor (solo se muestran al administrador)
-                    approvalRequests = UserRepository.approvalRequests(),
-                    onApproveRequest = { request -> UserRepository.approveRequest(request.correo) },
-                    onRejectRequest = { request -> UserRepository.rejectRequest(request.correo) }
+                    // Solicitudes de cuentas de vendedor, con su ficha (solo se muestran al administrador)
+                    approvalRequests = solicitudes,
+                    onApproveRequest = { request -> authViewModel.aprobar(request) },
+                    onRejectRequest = { request -> authViewModel.rechazar(request) }
                 )
             }
 
